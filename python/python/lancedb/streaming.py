@@ -1363,6 +1363,7 @@ class _ConsumerCommitIterator:
             batch = next(self._iterator)
         except StopIteration:
             self._terminal = True
+            self._dataset._pass_finished = True
             self._release()
             raise
         except BaseException as exc:
@@ -1567,7 +1568,8 @@ class StreamingDataset(IterableDataset):
         a random seed at construction time.
     epoch:
         Current training epoch.  Combined with ``shuffle_seed`` so that each
-        epoch produces a different sample ordering.
+        epoch produces a different sample ordering.  Iterating one dataset
+        again after a complete pass repeats the same ordering.
     rank:
         This process's rank in the distributed training group.
     world_size:
@@ -2180,6 +2182,9 @@ class StreamingDataset(IterableDataset):
         # push the watermark of the affected splits further ahead.  Splits
         # this instance has never iterated have no entry.
         self._resume_positions: dict[int, int] = {}
+        # Whether the last pass ran to its end.  Its positions are kept for
+        # state_dict() until the next pass starts over from the beginning.
+        self._pass_finished: bool = False
 
         base_only = False
         if pinned_external_plan is not None:
@@ -2940,9 +2945,11 @@ class StreamingDataset(IterableDataset):
                 self._release_consumer_iterator_after_failed_acquire(previous_lease)
                 raise
         try:
+            self._rewind_finished_pass()
             yield from self._iter_owned(
                 consumer_checkpoint_transport=consumer_checkpoint_transport
             )
+            self._pass_finished = True
         finally:
             if owner_token is not None:
                 self._release_consumer_iterator(owner_token)
@@ -4396,6 +4403,19 @@ class StreamingDataset(IterableDataset):
             ):
                 self._consumer_iterator_lease = None
 
+    def _rewind_finished_pass(self) -> None:
+        """Go back to the first row if the previous pass ran to its end."""
+        if not self._pass_finished:
+            return
+        self._pass_finished = False
+        self._consumer_checkpoint_requires_uniform = False
+        self._resume_offset = 0
+        self._resume_samples = {}
+        self._resume_positions = {}
+        self._pack_consumed = [0] * self._num_splits
+        self._pack_blocks_emitted = [0] * self._num_splits
+        self._pack_buffers = {}
+
     def _commit_worker_state(self, state: dict, *, require_uniform: bool) -> None:
         """Merge one trainer-consumed worker batch into parent state."""
         self._validate_checkpoint_provenance(
@@ -4531,6 +4551,7 @@ class StreamingDataset(IterableDataset):
                 for g, b in state["pack_buffers"].items()
             }
             self._consumer_checkpoint_requires_uniform = False
+            self._pass_finished = False
             self._pack_consumed = new_pack_consumed
             self._pack_blocks_emitted = new_pack_emitted
             self._pack_buffers = new_pack_buffers
@@ -4565,6 +4586,7 @@ class StreamingDataset(IterableDataset):
             }
 
         self._consumer_checkpoint_requires_uniform = False
+        self._pass_finished = False
         self._resume_offset = new_resume_offset
         self._resume_samples = new_resume_samples
         self._resume_positions = new_resume_positions
@@ -4856,6 +4878,7 @@ class StreamingDataLoader(DataLoader):
         owner_token = None
         try:
             owner_token = dataset._acquire_consumer_iterator()
+            dataset._rewind_finished_pass()
             state = dataset._checkpoint_snapshot()
             packed = dataset._pack_sequences is not None
             if packed:

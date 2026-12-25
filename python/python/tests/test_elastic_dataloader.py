@@ -628,6 +628,67 @@ def test_resumability_at_epoch_end(lance_table):
     )
 
 
+@pytest.mark.parametrize("block_size", [None, 3])
+def test_finished_dataset_starts_over(lance_table, block_size):
+    """Only a pass that ran to its end makes the next one start over."""
+    dataset = StreamingDataset(
+        lance_table, num_splits=4, shuffle_seed=SHUFFLE_SEED, block_size=block_size
+    )
+    interrupted = iter(dataset)
+    head = [next(interrupted)["id"] for _ in range(6)]
+    interrupted.close()
+    epoch = head + [row["id"] for row in dataset]
+    assert sorted(epoch) == list(range(NUM_ROWS))
+
+    finished = dataset.state_dict()
+    assert finished["samples_consumed_per_split"] == [NUM_ROWS // 4] * 4
+    assert [row["id"] for row in dataset] == epoch
+
+    # A restored end-of-epoch checkpoint still has nothing left to yield.
+    dataset.load_state_dict(finished)
+    assert list(dataset) == []
+    assert [row["id"] for row in dataset] == epoch
+
+
+def test_finished_packed_dataset_starts_over(tmp_path):
+    # The first pass ends with two tokens left over in the pack buffer.
+    table = _create_token_table(tmp_path, [[1, 2, 3, 4], [5, 6, 7, 8]])
+    dataset = _packed_dataset(table, 4, blocks_per_epoch=2)
+
+    for _ in range(2):
+        blocks = [block["input_ids"].tolist() for block in dataset]
+        assert blocks == [[1, 2, 3, 4], [9, 5, 6, 7]]
+        assert dataset.state_dict()["blocks_emitted_per_split"] == [2]
+
+
+@pytest.mark.parametrize(
+    "loader_class, options",
+    [
+        (torch.utils.data.DataLoader, {}),
+        (
+            torch.utils.data.DataLoader,
+            {
+                "num_workers": 1,
+                "persistent_workers": True,
+                "multiprocessing_context": "spawn",
+            },
+        ),
+        (StreamingDataLoader, {}),
+    ],
+    ids=["single-process", "persistent-workers", "streaming"],
+)
+def test_finished_loader_starts_over(tmp_path, loader_class, options):
+    """``for batch in loader`` in every epoch must see every row each time."""
+    db = lancedb.connect(tmp_path)
+    table = db.create_table("epochs", pa.table({"id": list(range(5))}))
+    dataset = StreamingDataset(table, num_splits=1, shuffle=False)
+    loader = loader_class(dataset, batch_size=2, **options)
+
+    epochs = [[batch["id"].tolist() for batch in loader] for _ in range(3)]
+
+    assert epochs == [[[0, 1], [2, 3], [4]]] * 3
+
+
 def test_resumability_state_dict_contains_required_keys(lance_table):
     """state_dict() must contain the keys the design doc mandates.
 
@@ -1502,10 +1563,10 @@ def test_streaming_dataloader_owns_one_iterator_until_teardown(tmp_path):
         second._shutdown_workers()
         raise
 
-    # Natural exhaustion releases ownership too.
+    # Natural exhaustion releases ownership too, and the next pass starts over.
     third = iter(loader)
     try:
-        assert list(third) == []
+        assert [batch["id"].tolist() for batch in third] == [[0, 1], [2, 3]]
     finally:
         third._shutdown_workers()
 
@@ -1626,9 +1687,10 @@ def test_loader_acquires_before_snapshot_and_cleans_interrupted_acquire(
 
     assert not thread.is_alive()
     assert pending_errors == []
-    assert observed_snapshots == [[4]]
+    # The first pass had finished by then, so the pending one starts over.
+    assert observed_snapshots == [[0]]
     assert len(pending) == 1
-    assert list(pending[0]) == []
+    assert [batch["id"].tolist() for batch in pending[0]] == [[0, 1], [2, 3]]
     assert dataset.state_dict()["samples_consumed_per_split"] == [4]
 
     def interrupted_acquire():
